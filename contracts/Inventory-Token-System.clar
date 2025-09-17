@@ -6,10 +6,16 @@
 (define-constant err-unauthorized (err u104))
 (define-constant err-invalid-quantity (err u105))
 (define-constant err-item-not-transferable (err u106))
+(define-constant err-insufficient-staked (err u107))
+(define-constant err-staking-not-active (err u108))
+(define-constant err-nothing-staked (err u109))
 
 (define-data-var next-item-id uint u1)
 (define-data-var next-token-id uint u1)
+(define-data-var next-stake-id uint u1)
 (define-data-var contract-paused bool false)
+(define-data-var global-reward-rate uint u10)
+(define-data-var staking-enabled bool true)
 
 (define-map items
     { item-id: uint }
@@ -61,6 +67,41 @@
     }
 )
 
+(define-map staking-positions
+    { stake-id: uint }
+    {
+        user: principal,
+        item-id: uint,
+        quantity: uint,
+        staked-at: uint,
+        last-reward-claim: uint,
+        reward-rate: uint,
+        is-active: bool,
+    }
+)
+
+(define-map user-stakes
+    {
+        user: principal,
+        item-id: uint,
+    }
+    {
+        total-staked: uint,
+        active-stakes: uint,
+        total-rewards: uint,
+    }
+)
+
+(define-map item-staking-pools
+    { item-id: uint }
+    {
+        total-staked: uint,
+        reward-multiplier: uint,
+        min-stake-duration: uint,
+        active-stakers: uint,
+    }
+)
+
 (define-read-only (get-item (item-id uint))
     (map-get? items { item-id: item-id })
 )
@@ -83,6 +124,37 @@
 
 (define-read-only (get-item-metadata (item-id uint))
     (map-get? item-metadata { item-id: item-id })
+)
+
+(define-read-only (get-staking-position (stake-id uint))
+    (map-get? staking-positions { stake-id: stake-id })
+)
+
+(define-read-only (get-user-stake-info
+        (user principal)
+        (item-id uint)
+    )
+    (default-to {
+        total-staked: u0,
+        active-stakes: u0,
+        total-rewards: u0,
+    }
+        (map-get? user-stakes {
+            user: user,
+            item-id: item-id,
+        })
+    )
+)
+
+(define-read-only (get-staking-pool (item-id uint))
+    (default-to {
+        total-staked: u0,
+        reward-multiplier: u100,
+        min-stake-duration: u144,
+        active-stakers: u0,
+    }
+        (map-get? item-staking-pools { item-id: item-id })
+    )
 )
 
 (define-read-only (is-authorized-operator
@@ -114,6 +186,51 @@
     (or
         (is-eq caller item-owner)
         (is-authorized-operator item-owner caller)
+    )
+)
+
+(define-private (calculate-staking-rewards
+        (quantity uint)
+        (staked-duration uint)
+        (reward-rate uint)
+        (pool-multiplier uint)
+    )
+    (let (
+            (base-reward (* quantity staked-duration))
+            (rate-adjusted (* base-reward reward-rate))
+            (pool-adjusted (* rate-adjusted pool-multiplier))
+        )
+        (/ pool-adjusted u10000)
+    )
+)
+
+(define-private (update-staking-pool
+        (item-id uint)
+        (quantity-change int)
+        (staker-change int)
+    )
+    (let (
+            (current-pool (get-staking-pool item-id))
+            (new-total (if (>= quantity-change 0)
+                (+ (get total-staked current-pool) (to-uint quantity-change))
+                (- (get total-staked current-pool)
+                    (to-uint (* quantity-change -1))
+                )
+            ))
+            (new-stakers (if (>= staker-change 0)
+                (+ (get active-stakers current-pool) (to-uint staker-change))
+                (- (get active-stakers current-pool)
+                    (to-uint (* staker-change -1))
+                )
+            ))
+        )
+        (map-set item-staking-pools { item-id: item-id }
+            (merge current-pool {
+                total-staked: new-total,
+                active-stakers: new-stakers,
+            })
+        )
+        true
     )
 )
 
@@ -528,6 +645,220 @@
             (merge item-data { owner: new-owner })
         )
         (ok true)
+    )
+)
+
+(define-public (stake-tokens
+        (item-id uint)
+        (quantity uint)
+    )
+    (let (
+            (item-data (unwrap! (get-item item-id) err-not-found))
+            (user-tokens (get-user-tokens tx-sender item-id))
+            (current-stake-id (var-get next-stake-id))
+            (current-block burn-block-height)
+            (user-stake-info (get-user-stake-info tx-sender item-id))
+            (pool-info (get-staking-pool item-id))
+        )
+        (asserts! (not (var-get contract-paused)) err-unauthorized)
+        (asserts! (var-get staking-enabled) err-staking-not-active)
+        (asserts! (> quantity u0) err-invalid-quantity)
+        (asserts! (>= (get total-quantity user-tokens) quantity)
+            err-insufficient-tokens
+        )
+
+        (map-set staking-positions { stake-id: current-stake-id } {
+            user: tx-sender,
+            item-id: item-id,
+            quantity: quantity,
+            staked-at: current-block,
+            last-reward-claim: current-block,
+            reward-rate: (var-get global-reward-rate),
+            is-active: true,
+        })
+
+        (map-set user-stakes {
+            user: tx-sender,
+            item-id: item-id,
+        } {
+            total-staked: (+ (get total-staked user-stake-info) quantity),
+            active-stakes: (+ (get active-stakes user-stake-info) u1),
+            total-rewards: (get total-rewards user-stake-info),
+        })
+
+        (map-set user-item-tokens {
+            user: tx-sender,
+            item-id: item-id,
+        } { total-quantity: (- (get total-quantity user-tokens) quantity) }
+        )
+
+        (update-staking-pool item-id (to-int quantity) 1)
+        (var-set next-stake-id (+ current-stake-id u1))
+        (ok current-stake-id)
+    )
+)
+
+(define-public (unstake-tokens (stake-id uint))
+    (let (
+            (stake-position (unwrap! (get-staking-position stake-id) err-not-found))
+            (staker (get user stake-position))
+            (item-id (get item-id stake-position))
+            (quantity (get quantity stake-position))
+            (staked-at (get staked-at stake-position))
+            (current-block burn-block-height)
+            (staked-duration (- current-block staked-at))
+            (pool-info (get-staking-pool item-id))
+            (user-tokens (get-user-tokens staker item-id))
+            (user-stake-info (get-user-stake-info staker item-id))
+            (rewards (calculate-staking-rewards quantity staked-duration
+                (get reward-rate stake-position)
+                (get reward-multiplier pool-info)
+            ))
+        )
+        (asserts! (not (var-get contract-paused)) err-unauthorized)
+        (asserts! (is-eq tx-sender staker) err-unauthorized)
+        (asserts! (get is-active stake-position) err-nothing-staked)
+        (asserts! (>= staked-duration (get min-stake-duration pool-info))
+            err-staking-not-active
+        )
+
+        (map-set staking-positions { stake-id: stake-id }
+            (merge stake-position { is-active: false })
+        )
+
+        (map-set user-stakes {
+            user: staker,
+            item-id: item-id,
+        } {
+            total-staked: (- (get total-staked user-stake-info) quantity),
+            active-stakes: (- (get active-stakes user-stake-info) u1),
+            total-rewards: (+ (get total-rewards user-stake-info) rewards),
+        })
+
+        (map-set user-item-tokens {
+            user: staker,
+            item-id: item-id,
+        } { total-quantity: (+ (get total-quantity user-tokens) quantity) }
+        )
+
+        (update-staking-pool item-id (* -1 (to-int quantity)) -1)
+        (ok {
+            unstaked-quantity: quantity,
+            rewards-earned: rewards,
+        })
+    )
+)
+
+(define-public (configure-staking-pool
+        (item-id uint)
+        (reward-multiplier uint)
+        (min-stake-duration uint)
+    )
+    (let (
+            (item-data (unwrap! (get-item item-id) err-not-found))
+            (item-owner (get owner item-data))
+            (current-pool (get-staking-pool item-id))
+        )
+        (asserts! (not (var-get contract-paused)) err-unauthorized)
+        (asserts! (is-owner-or-operator item-owner tx-sender) err-unauthorized)
+        (asserts! (> reward-multiplier u0) err-invalid-quantity)
+        (asserts! (> min-stake-duration u0) err-invalid-quantity)
+
+        (map-set item-staking-pools { item-id: item-id }
+            (merge current-pool {
+                reward-multiplier: reward-multiplier,
+                min-stake-duration: min-stake-duration,
+            })
+        )
+        (ok true)
+    )
+)
+
+(define-public (claim-staking-rewards (stake-id uint))
+    (let (
+            (stake-position (unwrap! (get-staking-position stake-id) err-not-found))
+            (staker (get user stake-position))
+            (item-id (get item-id stake-position))
+            (quantity (get quantity stake-position))
+            (last-claim (get last-reward-claim stake-position))
+            (current-block burn-block-height)
+            (claim-duration (- current-block last-claim))
+            (pool-info (get-staking-pool item-id))
+            (user-stake-info (get-user-stake-info staker item-id))
+            (rewards (calculate-staking-rewards quantity claim-duration
+                (get reward-rate stake-position)
+                (get reward-multiplier pool-info)
+            ))
+        )
+        (asserts! (not (var-get contract-paused)) err-unauthorized)
+        (asserts! (is-eq tx-sender staker) err-unauthorized)
+        (asserts! (get is-active stake-position) err-nothing-staked)
+        (asserts! (> rewards u0) err-invalid-quantity)
+
+        (map-set staking-positions { stake-id: stake-id }
+            (merge stake-position { last-reward-claim: current-block })
+        )
+
+        (map-set user-stakes {
+            user: staker,
+            item-id: item-id,
+        } {
+            total-staked: (get total-staked user-stake-info),
+            active-stakes: (get active-stakes user-stake-info),
+            total-rewards: (+ (get total-rewards user-stake-info) rewards),
+        })
+
+        (ok rewards)
+    )
+)
+
+(define-read-only (preview-staking-rewards (stake-id uint))
+    (match (get-staking-position stake-id)
+        stake-position (let (
+                (quantity (get quantity stake-position))
+                (last-claim (get last-reward-claim stake-position))
+                (current-block burn-block-height)
+                (claim-duration (- current-block last-claim))
+                (item-id (get item-id stake-position))
+                (pool-info (get-staking-pool item-id))
+                (rewards (calculate-staking-rewards quantity claim-duration
+                    (get reward-rate stake-position)
+                    (get reward-multiplier pool-info)
+                ))
+            )
+            (ok {
+                stake-id: stake-id,
+                pending-rewards: rewards,
+                claim-duration: claim-duration,
+                can-claim: (and (get is-active stake-position) (> rewards u0)),
+            })
+        )
+        err-not-found
+    )
+)
+
+(define-read-only (get-staking-info)
+    {
+        next-stake-id: (var-get next-stake-id),
+        global-reward-rate: (var-get global-reward-rate),
+        staking-enabled: (var-get staking-enabled),
+    }
+)
+
+(define-public (update-global-reward-rate (new-rate uint))
+    (begin
+        (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+        (asserts! (> new-rate u0) err-invalid-quantity)
+        (var-set global-reward-rate new-rate)
+        (ok new-rate)
+    )
+)
+
+(define-public (toggle-staking (enabled bool))
+    (begin
+        (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+        (var-set staking-enabled enabled)
+        (ok enabled)
     )
 )
 
