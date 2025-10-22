@@ -904,3 +904,63 @@
         err-not-found
     )
 )
+
+(define-public (purchase-tokens
+        (item-id uint)
+        (quantity uint)
+        (recipient principal)
+    )
+    (let (
+            (item-data (unwrap! (get-item item-id) err-not-found))
+            (current-supply (get token-supply item-data))
+            (max-supply (get max-supply item-data))
+            (item-owner (get owner item-data))
+            (price (get price-per-token item-data))
+            (current-token-id (var-get next-token-id))
+            (current-block u0)
+            (recipient-tokens (get-user-tokens recipient item-id))
+            (total-cost (* quantity price))
+        )
+        (asserts! (not (var-get contract-paused)) err-unauthorized)
+        (asserts! (> quantity u0) err-invalid-quantity)
+        (asserts! (> price u0) err-invalid-quantity)
+        (asserts! (<= (+ current-supply quantity) max-supply)
+            err-insufficient-tokens
+        )
+
+        (try! (stx-transfer? total-cost tx-sender item-owner))
+
+        (map-set tokens { token-id: current-token-id } {
+            item-id: item-id,
+            owner: recipient,
+            quantity: quantity,
+            acquired-at: current-block,
+            serial-number: (+ current-supply u1),
+        })
+
+        (map-set items { item-id: item-id }
+            (merge item-data { token-supply: (+ current-supply quantity) })
+        )
+
+        (map-set user-item-tokens {
+            user: recipient,
+            item-id: item-id,
+        } { total-quantity: (+ (get total-quantity recipient-tokens) quantity) }
+        )
+
+        (var-set next-token-id (+ current-token-id u1))
+        (ok current-token-id)
+    )
+)
+
+(define-read-only (quote-purchase-cost
+        (item-id uint)
+        (quantity uint)
+    )
+    (match (get-item item-id)
+        item-data (let ((price (get price-per-token item-data)))
+            (ok { total-cost: (* quantity price) })
+        )
+        err-not-found
+    )
+)
