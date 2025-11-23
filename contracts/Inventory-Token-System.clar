@@ -964,3 +964,63 @@
         err-not-found
     )
 )
+
+(define-private (accumulate-my-portfolio
+        (item-id uint)
+        (acc {
+            total-items: uint,
+            total-tokens: uint,
+            total-staked: uint,
+            active-stakes: uint,
+            total-rewards: uint,
+        })
+    )
+    (let (
+            (maybe-user-tokens (map-get? user-item-tokens {
+                user: tx-sender,
+                item-id: item-id,
+            }))
+            (maybe-user-stake (map-get? user-stakes {
+                user: tx-sender,
+                item-id: item-id,
+            }))
+            (user-tokens (default-to { total-quantity: u0 } maybe-user-tokens))
+            (user-stake-info (default-to {
+                total-staked: u0,
+                active-stakes: u0,
+                total-rewards: u0,
+            }
+                maybe-user-stake
+            ))
+            (has-tokens (> (get total-quantity user-tokens) u0))
+            (has-stake (> (get total-staked user-stake-info) u0))
+            (owns-item (or has-tokens has-stake))
+            (increment-items (if owns-item
+                u1
+                u0
+            ))
+        )
+        {
+            total-items: (+ (get total-items acc) increment-items),
+            total-tokens: (+ (get total-tokens acc) (get total-quantity user-tokens)),
+            total-staked: (+ (get total-staked acc) (get total-staked user-stake-info)),
+            active-stakes: (+ (get active-stakes acc) (get active-stakes user-stake-info)),
+            total-rewards: (+ (get total-rewards acc) (get total-rewards user-stake-info)),
+        }
+    )
+)
+
+(define-read-only (get-my-portfolio)
+    (let (
+            (item-ids (generate-item-id-list (var-get next-item-id)))
+            (initial {
+                total-items: u0,
+                total-tokens: u0,
+                total-staked: u0,
+                active-stakes: u0,
+                total-rewards: u0,
+            })
+        )
+        (fold accumulate-my-portfolio item-ids initial)
+    )
+)
